@@ -2,11 +2,52 @@
 import os
 import sqlite3
 import uuid
+import hashlib
 from datetime import datetime
-from flask import Flask, request, jsonify, send_file, abort
+from flask import Flask, request, jsonify, send_file, abort, session
 from Crypto.Cipher import AES
 from Crypto.Random import get_random_bytes
 from io import BytesIO
+from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from flask import Flask, request, jsonify, send_file, redirect, url_for
+from hashlib import sha256
+import base64
+import sys
+from werkzeug.utils import secure_filename
+from flask_login import LoginManager
+import datetime
+
+app = Flask(__name__)
+app.secret_key = "super-secret-key"
+
+# --- LOGIN SETUP ---
+login_manager = LoginManager()
+login_manager.init_app(app)
+login_manager.login_view = "login"
+
+# Dummy user for demo
+users = {"admin": {"password": "password123"}}
+
+class User(UserMixin):
+    def __init__(self, id):
+        self.id = id
+
+    def get_id(self):
+        return str(self.id)
+
+ALLOWED_EXTENSIONS = {"txt", "pdf", "png", "jpg", "jpeg", "gif"}
+
+def allowed_file(filename):
+    return (
+        "." in filename
+        and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+    )
+
+@login_manager.user_loader
+def load_user(user_id):
+    if user_id in users:
+        return User(user_id)
+    return None
 
 # Config
 STORAGE_DIR = os.getenv("STORAGE_DIR", "./storage")
@@ -35,7 +76,7 @@ except Exception:
     except Exception:
         raise RuntimeError("FILE_KEY must be 32 bytes (hex or base64-encoded).")
 
-app = Flask(__name__)
+#app = Flask(__name__)
 
 os.makedirs(STORAGE_DIR, exist_ok=True)
 
@@ -49,6 +90,7 @@ def init_db():
             stored_name TEXT,
             content_type TEXT,
             size INTEGER,
+            file_hash TEXT,
             uploaded_at TEXT
         )
     ''')
@@ -57,126 +99,184 @@ def init_db():
 
 init_db()
 
-def encrypt_bytes(data: bytes) -> bytes:
-    cipher = AES.new(key_bytes, AES.MODE_GCM)
-    ciphertext, tag = cipher.encrypt_and_digest(data)
-    # store: nonce(16) + tag(16) + ciphertext
-    return cipher.nonce + tag + ciphertext
+def encrypt_bytes_gcm(key: bytes, plaintext: bytes):
+    nonce = get_random_bytes(12)
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+    ct, tag = cipher.encrypt_and_digest(plaintext)
+    return nonce + tag + ct  # store in this order
 
-def decrypt_bytes(blob: bytes) -> bytes:
-    # blob structure: nonce(16) + tag(16) + ciphertext
-    if len(blob) < 32:
-        raise ValueError("blob too short")
-    nonce = blob[:16]
-    tag = blob[16:32]
-    ciphertext = blob[32:]
-    cipher = AES.new(key_bytes, AES.MODE_GCM, nonce=nonce)
-    data = cipher.decrypt_and_verify(ciphertext, tag)
-    return data
+def decrypt_bytes_gcm(key: bytes, blob: bytes):
+    nonce, tag, ct = blob[:12], blob[12:28], blob[28:]
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+    return cipher.decrypt_and_verify(ct, tag)
 
+
+@app.route('/login', methods=['POST'])
+def login():
+    try:
+        # Expecting JSON payload
+        data = request.get_json()
+        if not data:
+            return jsonify({"error": "Missing JSON body"}), 400
+
+        username = data.get("username")
+        password = data.get("password")
+
+        if not username or not password:
+            return jsonify({"error": "Missing username or password"}), 400
+
+        if username == "admin" and password == "password123":
+            session["user"] = username
+            return jsonify({"message": "Login successful"}), 200
+        else:
+            return jsonify({"error": "Invalid credentials"}), 401
+
+    except Exception as e:
+        return jsonify({"error": f"Server error: {str(e)}"}), 500
+
+
+@app.route("/logout", methods=["POST"])
+@login_required
+def logout():
+    logout_user()
+    return jsonify({"message": "Logged out successfully"})
+
+
+UPLOAD_FOLDER = 'uploads'
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_SIZE
+
+
+
+# === ROUTES ===
 @app.route("/upload", methods=["POST"])
+@login_required
 def upload():
-    if "file" not in request.files:
-        return jsonify({"error": "no file part"}), 400
-    f = request.files["file"]
-    if f.filename == "":
-        return jsonify({"error": "no filename"}), 400
+    # Option 1: Handle normal file uploads
+    if "file" in request.files:
+        f = request.files["file"]
 
-    # basic size check (read into memory — for big files implement streaming)
-    data = f.read()
-    if len(data) > MAX_FILE_SIZE:
+        if f.filename == "":
+            return jsonify({"error": "no filename"}), 400
+
+        if not allowed_file(f.filename):
+            return jsonify({"error": "file type not allowed"}), 400
+
+        filename = secure_filename(f.filename)
+        file_data = f.read()
+
+    # Option 2: Handle raw body uploads
+    else:
+        file_data = request.get_data()
+        if not file_data:
+            return jsonify({"error": "no file found"}), 400
+        filename = "uploaded_raw.bin"
+
+    # Basic size check
+    if len(file_data) > MAX_FILE_SIZE:
         return jsonify({"error": "file too large"}), 413
 
-    # sanitize filename (very basic)
-    original_name = os.path.basename(f.filename)
+    # Compute hash
+    file_hash = hashlib.sha256(file_data).hexdigest()
 
-    # encrypt
-    encrypted = encrypt_bytes(data)
+    # Encrypt file
+    encrypted = encrypt_bytes_gcm(key_bytes, file_data)
 
-    # store file as uuid
+    # Save with UUID
     file_id = str(uuid.uuid4())
     stored_name = f"{file_id}.bin"
     path = os.path.join(STORAGE_DIR, stored_name)
+    os.makedirs(STORAGE_DIR, exist_ok=True)
     with open(path, "wb") as fd:
         fd.write(encrypted)
 
-    # save metadata
+    # Save metadata
+    import datetime
+
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute("INSERT INTO files (id, original_name, stored_name, content_type, size, uploaded_at) VALUES (?, ?, ?, ?, ?, ?)",
-              (file_id, original_name, stored_name, f.mimetype, len(data), datetime.utcnow().isoformat()))
+    c.execute(
+        """INSERT INTO files (id, original_name, stored_name, content_type, size, file_hash, uploaded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (
+            file_id, 
+            filename, 
+            stored_name, 
+            "application/octet-stream", 
+            len(file_data), 
+            file_hash, 
+            datetime.datetime.now(datetime.timezone.utc).isoformat()
+))
     conn.commit()
     conn.close()
 
-    return jsonify({"id": file_id, "original_name": original_name}), 201
+    return jsonify({
+        "id": file_id,
+        "original_name": filename,
+        "hash": file_hash
+    }), 201
 
-import io, os, sqlite3
-@app.route('/download/<file_id>', methods=['GET'])
+
+@app.route("/download/<file_id>", methods=["GET"])
+@login_required
 def download(file_id):
-    conn = sqlite3.connect('files.db')
-    c = conn.cursor()
-    c.execute("SELECT original_name, stored_name FROM files WHERE id = ?", (file_id,))
-    row = c.fetchone()
-    conn.close()
-
-    if row is None:
-        return jsonify({"error": "File not found"}), 404
-
-    original_name, stored_name = row
-    file_path = os.path.join("storage", stored_name)
-
-    if not os.path.exists(file_path):
-        return jsonify({"error": "Encrypted file missing from storage"}), 404
-
-    # Read encrypted data from file
-    with open(file_path, "rb") as f:
-        encrypted_data = f.read()
-
-    # Decrypt the data
-    nonce = encrypted_data[:16]
-    ciphertext = encrypted_data[16:]
-
-    cipher = AES.new(bytes.fromhex(os.environ['FILE_KEY']), AES.MODE_EAX, nonce=nonce)
-    decrypted_data = cipher.decrypt(ciphertext)
-
-    # Send decrypted file
-    return send_file(
-        io.BytesIO(decrypted_data),
-        as_attachment=True,
-        download_name=original_name
-    )
-
-
-#@app.route("/download/<file_id>", methods=["GET"])
-#def download(file_id):
-    # lookup
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute("SELECT original_name, stored_name, content_type FROM files WHERE id = ?", (file_id,))
     row = c.fetchone()
     conn.close()
+
     if not row:
         abort(404)
+
     original_name, stored_name, content_type = row
     path = os.path.join(STORAGE_DIR, stored_name)
+
     if not os.path.isfile(path):
         abort(404)
 
-    # read and decrypt
     with open(path, "rb") as fd:
         blob = fd.read()
     try:
-        data = decrypt_bytes(blob)
+       data = decrypt_bytes_gcm(key_bytes, blob)
     except Exception as e:
         app.logger.error("Decrypt failed: %s", e)
         abort(500)
 
     bio = BytesIO(data)
     bio.seek(0)
-    # send as attachment
     return send_file(bio, mimetype=content_type or "application/octet-stream",
                      as_attachment=True, download_name=original_name)
 
+# === START SERVER ===
 if __name__ == "__main__":
-    # Warning: dev server. Use gunicorn/uvicorn + TLS for real deployment.
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    use_ssl = "--ssl" in sys.argv
+    print("\n📜 Registered Flask Routes:")
+    for rule in app.url_map.iter_rules():
+        print(f"  {rule}")
+    print("======================================\n")
+
+    if use_ssl:
+        app.run(host="0.0.0.0", port=5000, ssl_context=("cert.pem", "key.pem"), debug=True)
+    else:
+        app.run(host="0.0.0.0", port=5000, debug=True)
+
+# === START SERVER ===
+#if __name__ == "__main__":
+    #ssl_mode = "--ssl" in sys.argv
+
+    # Debug route print
+    #print("\n📜 Registered Flask Routes:")
+   # for rule in app.url_map.iter_rules():
+   #     print(f"  {rule}")
+    #print("======================================\n")
+
+    #if ssl_mode:
+       # if not (os.path.isfile("cert.pem") and os.path.isfile("key.pem")):
+            # sys.exit(1)
+        #print("🚀 Starting File Portal with HTTPS (SSL enabled)...")
+        #app.run(host="0.0.0.0", port=5000, ssl_context=("cert.pem", "key.pem"), debug=True)
+    #else:
+       # print("🚀 Starting File Portal with HTTP (no SSL)...")
+        #app.run(host="0.0.0.0", port=5000, debug=True)

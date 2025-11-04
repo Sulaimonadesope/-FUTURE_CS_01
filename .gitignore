@@ -1,17 +1,8 @@
-# Python cache
 __pycache__/
 *.pyc
-
-# Virtual environment
-.venv/
-
-# Database & storage (contains sensitive data)
-files.db
-storage/
-
-# Environment variables (if you add them later)
+*.db
 .env
-
-# VSCode or IDE files
-.vscode/
-.idea/
+cert.pem
+key.pem
+storage/
+uploads/
